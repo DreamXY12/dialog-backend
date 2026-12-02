@@ -17,7 +17,7 @@ class SessionInfo(BaseModel):
 
 class MessageDetail(BaseModel):
     message_uuid: str
-    session_uuid: str
+    session_uuid: Optional[str] = None
     sender_type: str
     sender_id: int
     content: Optional[str]
@@ -36,7 +36,7 @@ class MessageDetail(BaseModel):
 
 
 class MessageListResponse(BaseModel):
-    session_uuid: str
+    session_uuid: Optional[str] = None
     total_count: int
     page: int
     page_size: int
@@ -45,7 +45,7 @@ class MessageListResponse(BaseModel):
 
 
 class ActiveSessionResponse(BaseModel):
-    session_uuid: str
+    session_uuid: Optional[str] = None
     session_number: int
     status: str
     start_time: Optional[str]
