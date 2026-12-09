@@ -2,14 +2,11 @@ import socketio
 import uuid
 import time
 import asyncio
-import aiohttp
 import json
 
 # 改成
 from redis.asyncio import Redis
 from sqlalchemy.orm import Session
-from yaml import emit
-
 from sql.start import get_db
 from sql.people_models import Message, ConversationSession, ChatRoom, NurseWorkShift
 from sql.people_models import SenderType, SessionStatus, SessionType
@@ -17,8 +14,6 @@ from sql.nurse_curd import  unassign_patient_from_specific_nurse_by_phone
 from typing import Optional, Dict, List
 from datetime import datetime
 from sql.chat_histoty_curd import get_room_uuid_by_id
-from sql.patient_curd import get_nurse
-from sql.nurse_curd import get_patient_ids_by_nurse
 from sql.chat_histoty_curd import update_message_session_uuid
 import httpx
 import urllib3
@@ -56,6 +51,176 @@ REDIS_USER_ROLE = "chat:user_role"
 REDIS_SID_TO_USER = "chat:sid_to_user"
 REDIS_ROOM_INFO = "chat:room_info"
 REDIS_AI_REPLY_LOCK = "chat:ai_replying"
+
+# =========================
+# 会话控制状态（新增）
+# =========================
+REDIS_ROOM_CONTROL_PREFIX = "chat:room_control:"
+REDIS_ROOM_NURSE_SIDS_PREFIX = "chat:room_nurse_sids:"
+
+CONTROL_AI_ACTIVE = "AI_ACTIVE"
+CONTROL_TAKEOVER_PENDING = "TAKEOVER_PENDING"
+CONTROL_HUMAN_CONTROLLED = "HUMAN_CONTROLLED"
+
+NURSE_LEASE_SECONDS = 90
+
+LEASE_TASK_INTERVAL = 15  # 租约过期扫描间隔（秒）
+
+def _control_key(room_uuid: str) -> str:
+    return f"{REDIS_ROOM_CONTROL_PREFIX}{room_uuid}"
+
+
+def _nurse_sids_key(room_uuid: str) -> str:
+    return f"{REDIS_ROOM_NURSE_SIDS_PREFIX}{room_uuid}"
+
+async def _write_hash(key: str, mapping: dict) -> None:
+    """兼容旧版 redis-py：逐个 HSET，避免 mapping 关键字不生效导致 HSET 参数不足"""
+    if not mapping:
+        return
+    for field, value in mapping.items():
+        await redis.hset(key, field, value)
+
+async def _ensure_room_control(room_uuid: str) -> None:
+    """
+    确保控制状态 key 存在。
+    - 不存在：初始化为 AI_ACTIVE。
+    - 已存在但是"半残状态"（非 AI_ACTIVE 但 owner 为空且 lease 为 0）：视为无效，重置为 AI_ACTIVE。
+    不再从旧的 ai_enabled/abort_ai 推断。
+    """
+    key = _control_key(room_uuid)
+    raw = await redis.hgetall(key)
+    if not raw:
+        await _write_hash(key, {
+            "control_state": CONTROL_AI_ACTIVE,
+            "owner_id": "",
+            "lease_expires_at": 0,
+            "version": 1,
+            "generation": 1,
+        })
+        return
+
+    state = raw.get("control_state", CONTROL_AI_ACTIVE)
+    owner = raw.get("owner_id") or ""
+    lease = int(raw.get("lease_expires_at") or 0)
+    if state != CONTROL_AI_ACTIVE and not owner and lease == 0:
+        # 无 owner、无租约的接管态是无效状态（旧代码从 ai_enabled 推断会留下这种）
+        await _write_hash(key, {
+            "control_state": CONTROL_AI_ACTIVE,
+            "owner_id": "",
+            "lease_expires_at": 0,
+        })
+        await redis.hincrby(key, "version", 1)
+        logger.warning(f"_ensure_room_control 自愈无效控制状态 room={room_uuid} old_state={state}")
+
+async def get_room_control(room_uuid: str) -> dict:
+    raw = await redis.hgetall(_control_key(room_uuid))
+    if not raw:
+        return {
+            "control_state": CONTROL_AI_ACTIVE,
+            "owner_id": "",
+            "lease_expires_at": 0,
+            "version": 0,
+            "generation": 0,
+        }
+    return {
+        "control_state": raw.get("control_state", CONTROL_AI_ACTIVE),
+        "owner_id": raw.get("owner_id") or "",
+        "lease_expires_at": int(raw.get("lease_expires_at") or 0),
+        "version": int(raw.get("version") or 0),
+        "generation": int(raw.get("generation") or 0),
+    }
+
+
+async def set_room_control(room_uuid: str, bump_version: bool = True, **fields) -> int:
+    """
+        写控制状态。只有 control_state / owner_id / generation 变化时才 bump_version。
+        纯续租（lease_expires_at）请传 bump_version=False，避免 version 被心跳刷高。
+
+        返回当前 version（bump 后或未 bump 的当前值）。
+        """
+    key = _control_key(room_uuid)
+    if not await redis.exists(key):
+        await _write_hash(key, {
+            "control_state": CONTROL_AI_ACTIVE,
+            "owner_id": "",
+            "lease_expires_at": 0,
+            "version": 1,
+            "generation": 1,
+        })
+
+    allowed = {"control_state", "owner_id", "lease_expires_at", "generation"}
+    mapping = {k: ("" if v is None else v) for k, v in fields.items() if k in allowed}
+    if mapping:
+        await _write_hash(key, mapping)
+
+    if bump_version:
+        return await redis.hincrby(key, "version", 1)
+    return int(await redis.hget(key, "version") or 0)
+
+async def _atomic_set_control(
+    room_uuid: str,
+    expected_version: int,
+    state: str,
+    owner_id: str,
+    lease_expires_at: int,
+    bump_generation: bool = False,
+) -> tuple[bool, int]:
+    """
+    CAS 更新控制状态：只有当前 version == expected_version 才更新。
+    返回 (success, new_or_current_version)。
+    用 WATCH + MULTI 实现，不依赖 Lua。
+    """
+    key = _control_key(room_uuid)
+    try:
+        async with redis.pipeline(transaction=True) as pipe:
+            await pipe.watch(key)
+            current = await pipe.hget(key, "version")
+            if current is None:
+                await pipe.unwatch()
+                return False, 0
+            if int(current) != int(expected_version):
+                await pipe.unwatch()
+                return False, int(current)
+
+            pipe.multi()
+            await pipe.hset(key, "control_state", state)
+            await pipe.hset(key, "owner_id", owner_id or "")
+            await pipe.hset(key, "lease_expires_at", str(lease_expires_at))
+            if bump_generation:
+                await pipe.hincrby(key, "generation", 1)
+            await pipe.hincrby(key, "version", 1)
+            await pipe.execute()
+            return True, int(expected_version) + 1
+    except Exception as e:
+        logger.error(f"_atomic_set_control error room={room_uuid}: {e}", exc_info=True)
+        return False, 0
+
+
+async def _broadcast_room_state(room_uuid: str) -> None:
+    """广播控制状态快照。前端目前不监听 conversation:state，先发出去不影响现有逻辑。"""
+    ctrl = await get_room_control(room_uuid)
+    room = await get_room(room_uuid)
+    await sio.emit("conversation:state", {
+        "room_uuid": room_uuid,
+        "control_state": ctrl["control_state"],
+        "owner_id": ctrl["owner_id"],
+        "version": ctrl["version"],
+        "lease_expires_at": ctrl["lease_expires_at"],
+        "ai_session_id": room.get("ai_session_id") if room else None,
+    }, room=room_uuid)
+
+
+async def _add_nurse_sid(room_uuid: str, sid: str) -> int:
+    return await redis.sadd(_nurse_sids_key(room_uuid), sid)
+
+
+async def _remove_nurse_sid(room_uuid: str, sid: str) -> int:
+    return await redis.srem(_nurse_sids_key(room_uuid), sid)
+
+
+async def _count_nurse_sids(room_uuid: str) -> int:
+    return await redis.scard(_nurse_sids_key(room_uuid))
+
 # 用户登录时间记录相关 Redis Key
 REDIS_LAST_SEEN = "user:last_seen"           # Hash: patient_id -> timestamp (秒)
 REDIS_LAST_SEEN_NURSE   = "user:last_seen_nurse"
@@ -85,11 +250,32 @@ async def init_redis_once():
     await redis.delete(REDIS_USER_ROLE)
     await redis.delete(REDIS_SID_TO_USER)
 
+    # ✅ 重启后所有 socket 连接失效，清空护士房间 sid 集合，避免孤儿 sid
+    async for key in redis.scan_iter(match=f"{REDIS_ROOM_NURSE_SIDS_PREFIX}*", count=500):
+        await redis.delete(key)
+
+    # ✅ room_info 里的 nurse_sid / nurse_id 也是旧连接留下的，一并清空
+    # 注意：这里直接操作 Redis，不依赖 get_room / save_room（它们定义在后面）
+    for room_uuid in await redis.hkeys(REDIS_ROOM_INFO):
+        raw = await redis.hget(REDIS_ROOM_INFO, room_uuid)
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        data["nurse_sid"] = None
+        data["nurse_id"] = None
+        await redis.hset(REDIS_ROOM_INFO, room_uuid, json.dumps(data))
+
     # 预热护士-患者缓存
     await warmup_nurse_patient_cache()
 
     asyncio.create_task(sync_last_seen_to_db())
     print("🔄 后台登录时间同步任务已启动")
+
+    asyncio.create_task(lease_expiry_task())
+    print("🔄 租约过期扫描任务已启动")
 
 from sql.patient_curd import update_patients_last_login
 async def sync_last_seen_to_db():
@@ -149,6 +335,43 @@ async def sync_last_seen_to_db():
 
         except Exception as e:
             logger.error(f"❌ 同步任务异常: {e}")
+            await asyncio.sleep(5)
+
+async def lease_expiry_task():
+    """每 15 秒扫描一次，接管租约过期的房间自动释放为 AI_ACTIVE。"""
+    while True:
+        try:
+            await asyncio.sleep(LEASE_TASK_INTERVAL)
+            now = int(time.time())
+            async for key in redis.scan_iter(match=f"{REDIS_ROOM_CONTROL_PREFIX}*", count=200):
+                raw = await redis.hgetall(key)
+                if not raw:
+                    continue
+                state = raw.get("control_state", CONTROL_AI_ACTIVE)
+                if state == CONTROL_AI_ACTIVE:
+                    continue
+                lease = int(raw.get("lease_expires_at") or 0)
+                if lease == 0 or lease > now:
+                    continue
+
+                room_uuid = key[len(REDIS_ROOM_CONTROL_PREFIX):]
+                current_version = int(raw.get("version") or 0)
+                success, _ = await _atomic_set_control(
+                    room_uuid=room_uuid,
+                    expected_version=current_version,
+                    state=CONTROL_AI_ACTIVE,
+                    owner_id="",
+                    lease_expires_at=0,
+                    bump_generation=True,
+                )
+                if not success:
+                    # 扫描期间被心跳/接管改过，下一轮再处理
+                    continue
+
+                await _broadcast_room_state(room_uuid)
+                logger.info(f"租约过期自动释放 room={room_uuid} version={current_version}->{current_version + 1}")
+        except Exception as e:
+            logger.error(f"lease_expiry_task error: {e}", exc_info=True)
             await asyncio.sleep(5)
 
 # ==================== 护士-患者映射缓存辅助函数 ====================
@@ -285,14 +508,6 @@ def role_to_sender_type(role: str) -> str:
     else:
         return "system"
 
-async def get_patient_nurse_id(patient_id: str, db) -> str:
-    chat_room = get_room_uuid_by_id(db, patient_id=int(patient_id))
-    return str(chat_room["nurse_id"]) if chat_room and chat_room["nurse_id"] else ""
-
-async def get_nurse_patient_ids(nurse_id: str, db) -> List[str]:
-    chat_rooms = get_room_uuid_by_id(db, nurse_id=int(nurse_id))
-    return [str(cr["patient_id"]) for cr in chat_rooms] if chat_rooms else []
-
 # =========================
 # 安全异步任务（不崩溃）
 # =========================
@@ -354,14 +569,34 @@ async def disconnect(sid):
     await redis.hdel(REDIS_USER_ROLE, user_id)
     await redis.hdel(REDIS_SID_TO_USER, sid)
 
-    for room_uuid in await redis.hkeys(REDIS_ROOM_INFO):
-        room = await get_room(room_uuid)
-        if room.get("nurse_sid") == sid:
-            room["nurse_sid"] = None
-            room["nurse_id"] = None
-            room["ai_enabled"] = True
-            room["abort_ai"] = False
-            await save_room(room_uuid, room)
+    try:
+        async for key in redis.scan_iter(match=f"{REDIS_ROOM_NURSE_SIDS_PREFIX}*", count=200):
+            if not await redis.sismember(key, sid):
+                continue
+            room_uuid = key[len(REDIS_ROOM_NURSE_SIDS_PREFIX):]
+            try:
+                await _remove_nurse_sid(room_uuid, sid)
+
+                room = await get_room(room_uuid)
+                if room:
+                    remaining = await _count_nurse_sids(room_uuid)
+                    if remaining == 0:
+                        room["nurse_sid"] = None
+                        room["nurse_id"] = None
+                        now = int(time.time())
+                        # 只续租，不改控制状态 → bump_version=False
+                        await set_room_control(
+                            room_uuid,
+                            bump_version=False,
+                            lease_expires_at=now + NURSE_LEASE_SECONDS,
+                        )
+                        await save_room(room_uuid, room)
+
+                await _broadcast_room_state(room_uuid)
+            except Exception as e:
+                logger.error(f"disconnect 清理房间失败 room={room_uuid} sid={sid}: {e}", exc_info=True)
+    except Exception as e:
+        logger.error(f"disconnect 扫描护士房间失败 sid={sid}: {e}", exc_info=True)
 
     print(f"{role} {user_id} 下线")
 
@@ -392,13 +627,14 @@ async def join_room(sid, data):
                 room = {
                     "patient_sid": sid, "patient_id": patient_id,
                     "nurse_sid": None, "nurse_id": None,
-                    "ai_enabled": True, "abort_ai": False, "ai_session_id": None
+                    "ai_session_id": None
                 }
             else:
                 room["patient_sid"] = sid
                 room["patient_id"] = patient_id
 
             await save_room(room_uuid, room)
+            await _ensure_room_control(room_uuid)
 
         elif role == "nurse":
             if not target_patient_id:
@@ -413,18 +649,32 @@ async def join_room(sid, data):
                 room = {
                     "patient_sid": None, "patient_id": patient_id,
                     "nurse_sid": sid, "nurse_id": nurse_id,
-                    "ai_enabled": True, "abort_ai": False, "ai_session_id": None
+                    "ai_session_id": None
                 }
-            else:
+            # 多护士连接：所有 sid 进 Set；nurse_sid / nurse_id 仅兼容旧代码保留
+            await _add_nurse_sid(room_uuid, sid)
+            if not room.get("nurse_sid"):
                 room["nurse_sid"] = sid
-                room["nurse_id"] = nurse_id
-
+            room["nurse_id"] = nurse_id
             await save_room(room_uuid, room)
+            await _ensure_room_control(room_uuid)
 
+        ctrl = await get_room_control(room_uuid)
         await sio.enter_room(sid, room_uuid)
         await sio.emit("room_joined", {
-            "room_uuid": room_uuid, "role": role, "user_id": user_id, "success": True
+            "room_uuid": room_uuid,
+            "role": role,
+            "user_id": user_id,
+            "success": True,
+            # 新增：控制状态快照
+            "control_state": ctrl["control_state"],
+            "owner_id": ctrl["owner_id"],
+            "version": ctrl["version"],
+            "lease_expires_at": ctrl["lease_expires_at"],
         }, room=room_uuid)
+
+        # 新增：广播一次状态，病人端暂时忽略
+        await _broadcast_room_state(room_uuid)
 
     except Exception as e:
         await sio.emit("join_error", {"error": str(e)}, to=sid)
@@ -511,16 +761,22 @@ async def send_message(sid, data):
         }
         await sio.emit("receive_message", msg, room=room_uuid)
 
-        if data.get("chatMode") != "nurseType" and not room.get("ai_enabled", True):
-            room["ai_enabled"] = True
-            room["abort_ai"] = False
-            await save_room(room_uuid, room)
-
-        if role == "patient" and room.get("ai_enabled", True) and data.get("chatMode") != "nurseType":
-            ai_message_uuid = data.get("ai_message_uuid", None)
-            task = asyncio.create_task(safe_task(
-                handle_ai_reply(room_uuid, msg, current_ai_session_id,message_uuid=message.message_uuid,ai_message_uuid=ai_message_uuid)
-            ))
+        # AI 是否回复只读服务端控制状态，不再看客户端 chatMode
+        if role == "patient":
+            await _ensure_room_control(room_uuid)
+            ctrl = await get_room_control(room_uuid)
+            if ctrl["control_state"] == CONTROL_AI_ACTIVE:
+                ai_message_uuid = data.get("ai_message_uuid", None)
+                task = asyncio.create_task(safe_task(
+                    handle_ai_reply(
+                        room_uuid,
+                        msg,
+                        current_ai_session_id,
+                        message_uuid=message.message_uuid,
+                        ai_message_uuid=ai_message_uuid,
+                        generation=ctrl["generation"],
+                    )
+                ))
 
     # 🔥 关键 1：专门捕获 SQLAlchemy 事务错误
     except PendingRollbackError as e:
@@ -596,15 +852,22 @@ async def _emit_ai_error(room_uuid: str, ai_message_uuid: Optional[str], content
     except Exception as e:
         logger.error(f"_emit_ai_error 推送失败 room={room_uuid}: {e}")
 
-async def handle_ai_reply(room_uuid, user_msg, ai_session_id, message_uuid=None, ai_message_uuid=None):
+async def handle_ai_reply(room_uuid, user_msg, ai_session_id, message_uuid=None, ai_message_uuid=None, generation=None):
     # ==================== 第一阶段：获取必要信息（短暂持有 DB 连接） ====================
     lock_key = f"{REDIS_AI_REPLY_LOCK}:{room_uuid}"
     await redis.set(lock_key, "1", ex=400)  # 锁时间延长到200秒，避免并发冲突
 
     # 1. 从 Redis 获取房间信息（不需要 DB）
     room = await get_room(room_uuid)
-    if not room or room.get("abort_ai"):
+    if not room:
         await redis.delete(lock_key)
+        return
+
+    # 前置校验：任务启动时如果已经不是 AI_ACTIVE，直接丢弃
+    ctrl_now = await get_room_control(room_uuid)
+    if ctrl_now["control_state"] == CONTROL_HUMAN_CONTROLLED:
+        await redis.delete(lock_key)
+        logger.info(f"AI 任务启动前已被接管，丢弃 room={room_uuid}")
         return
 
     patient_id = room.get("patient_id")
@@ -760,6 +1023,7 @@ async def handle_ai_reply(room_uuid, user_msg, ai_session_id, message_uuid=None,
                     "state": "stopped"
                 }
                 await sio.emit("receive_message", ai_msg, room=room_uuid)
+                await redis.delete(lock_key)
                 return  # 注意：这里 return 后 finally 会执行
 
             # 创建新 session
@@ -841,14 +1105,27 @@ async def handle_ai_reply(room_uuid, user_msg, ai_session_id, message_uuid=None,
         except Exception as err:
             db.rollback()
             logger.error(f"错误消息入库提交失败: {err}")
+            await redis.delete(lock_key)
         return  # 注意：return 后 finally 会执行
 
     finally:
         db.close()
+
+    # ==================== 完成校验：generation / control_state ====================
+    ctrl_done = await get_room_control(room_uuid)
+    if generation is not None and ctrl_done["generation"] != generation:
         await redis.delete(lock_key)
+        logger.info(f"AI 回复丢弃：generation 已变 room={room_uuid} task={generation} current={ctrl_done['generation']}")
+        return
+
+    if ctrl_done["control_state"] == CONTROL_HUMAN_CONTROLLED:
+        await redis.delete(lock_key)
+        logger.info(f"AI 回复丢弃：护士已接管 room={room_uuid}")
+        return
+
+    # 注意：这里不再提前计算 is_pending，流式发送结束后重新读状态
 
     # ==================== 第四阶段：推送给前端（流式发送） ====================
-    # 这部分代码与原来相同，只是移到了数据库操作之后
     base_msg = {
         "message_uuid": ai_message_uuid,
         "room_uuid": room_uuid,
@@ -861,6 +1138,7 @@ async def handle_ai_reply(room_uuid, user_msg, ai_session_id, message_uuid=None,
     if not reply_text:
         ai_msg = {**base_msg, "content": "", "streaming": False, "state": ai_state}
         await sio.emit("receive_message", ai_msg, room=room_uuid)
+        await redis.delete(lock_key)
         return
 
     # 流式发送
@@ -887,19 +1165,145 @@ async def handle_ai_reply(room_uuid, user_msg, ai_session_id, message_uuid=None,
     }
     await sio.emit("receive_message", end_msg, room=room_uuid)
 
+    # 流式发送结束后重新读状态，处理流式期间护士接管的情况
+    ctrl_final = await get_room_control(room_uuid)
+    if ctrl_final["control_state"] == CONTROL_TAKEOVER_PENDING:
+        success, _ = await _atomic_set_control(
+            room_uuid=room_uuid,
+            expected_version=ctrl_final["version"],
+            state=CONTROL_HUMAN_CONTROLLED,
+            owner_id=ctrl_final["owner_id"],
+            lease_expires_at=int(time.time()) + NURSE_LEASE_SECONDS,
+            bump_generation=False,
+        )
+        if success:
+            await _broadcast_room_state(room_uuid)
+            logger.info(f"TAKEOVER_PENDING 转 HUMAN_CONTROLLED room={room_uuid}")
+        else:
+            logger.info(f"TAKEOVER_PENDING 转 HUMAN_CONTROLLED CAS 失败 room={room_uuid}")
+
+    await redis.delete(lock_key)
+
 # =========================
 # 其他事件（已稳定化）
 # =========================
+
 @sio.event
-async def nurse_takeover(sid, data):
-    room_id = data["room_id"]
-    active = data["active"]
-    room = await get_room(room_id)
-    if room:
-        room["ai_enabled"] = not active
-        room["abort_ai"] = active
-        await save_room(room_id, room)
-    await sio.emit("nurse_takeover", {"active": active}, room=room_id)
+async def takeover_request(sid, data):
+    room_uuid = data.get("room_uuid")
+    expected_version = data.get("expected_version")
+    if not room_uuid or expected_version is None:
+        await sio.emit("takeover:rejected", {"room_uuid": room_uuid, "reason": "bad_request"}, to=sid)
+        return
+
+    nurse_id = await redis.hget(REDIS_SID_TO_USER, sid)
+    if not nurse_id:
+        await sio.emit("takeover:rejected", {"room_uuid": room_uuid, "reason": "unauthenticated"}, to=sid)
+        return
+
+    room = await get_room(room_uuid)
+    if not room:
+        await sio.emit("takeover:rejected", {"room_uuid": room_uuid, "reason": "room_not_found"}, to=sid)
+        return
+    await _ensure_room_control(room_uuid)
+
+    ctrl = await get_room_control(room_uuid)
+    # 已被其他护士接管：拒绝
+    if ctrl["control_state"] in (CONTROL_HUMAN_CONTROLLED, CONTROL_TAKEOVER_PENDING) and ctrl["owner_id"] not in ("", str(nurse_id)):
+        await sio.emit("takeover:rejected", {
+            "room_uuid": room_uuid,
+            "reason": "already_taken",
+            "current_version": ctrl["version"],
+            "owner_id": ctrl["owner_id"],
+        }, to=sid)
+        return
+
+    now = int(time.time())
+    # 有正在生成的 AI 回复 → TAKEOVER_PENDING（当前这条允许完成）
+    has_ai_pending = await redis.exists(f"{REDIS_AI_REPLY_LOCK}:{room_uuid}")
+    target_state = CONTROL_TAKEOVER_PENDING if has_ai_pending else CONTROL_HUMAN_CONTROLLED
+
+    success, new_version = await _atomic_set_control(
+        room_uuid=room_uuid,
+        expected_version=expected_version,
+        state=target_state,
+        owner_id=str(nurse_id),
+        lease_expires_at=now + NURSE_LEASE_SECONDS,
+        bump_generation=False,
+    )
+    if not success:
+        await sio.emit("takeover:rejected", {
+            "room_uuid": room_uuid,
+            "reason": "version_conflict",
+            "current_version": new_version,
+        }, to=sid)
+        return
+
+    await _broadcast_room_state(room_uuid)
+    await sio.emit("takeover:accepted", {
+        "room_uuid": room_uuid,
+        "control_state": target_state,
+        "version": new_version,
+        "owner_id": str(nurse_id),
+    }, room=room_uuid)
+
+
+@sio.event
+async def takeover_release(sid, data):
+    room_uuid = data.get("room_uuid")
+    expected_version = data.get("expected_version")
+    if not room_uuid or expected_version is None:
+        await sio.emit("takeover:rejected", {"room_uuid": room_uuid, "reason": "bad_request"}, to=sid)
+        return
+
+    nurse_id = await redis.hget(REDIS_SID_TO_USER, sid)
+    if not nurse_id:
+        await sio.emit("takeover:rejected", {"room_uuid": room_uuid, "reason": "unauthenticated"}, to=sid)
+        return
+
+    ctrl = await get_room_control(room_uuid)
+    if ctrl["owner_id"] and ctrl["owner_id"] != str(nurse_id):
+        await sio.emit("takeover:rejected", {
+            "room_uuid": room_uuid,
+            "reason": "not_owner",
+            "current_version": ctrl["version"],
+        }, to=sid)
+        return
+
+    success, new_version = await _atomic_set_control(
+        room_uuid=room_uuid,
+        expected_version=expected_version,
+        state=CONTROL_AI_ACTIVE,
+        owner_id="",
+        lease_expires_at=0,
+        bump_generation=True,
+    )
+    if not success:
+        await sio.emit("takeover:rejected", {
+            "room_uuid": room_uuid,
+            "reason": "version_conflict",
+            "current_version": new_version,
+        }, to=sid)
+        return
+
+    await _broadcast_room_state(room_uuid)
+
+@sio.event
+async def nurse_heartbeat(sid, data):
+    room_uuids = data.get("room_uuids") or []
+    nurse_id = await redis.hget(REDIS_SID_TO_USER, sid)
+    if not nurse_id:
+        return
+    now = int(time.time())
+    for room_uuid in room_uuids:
+        ctrl = await get_room_control(room_uuid)
+        # 只续自己拥有的、非 AI_ACTIVE 的接管租约
+        if ctrl["owner_id"] == str(nurse_id) and ctrl["control_state"] != CONTROL_AI_ACTIVE:
+            await set_room_control(
+                room_uuid,
+                bump_version=False,
+                lease_expires_at=now + NURSE_LEASE_SECONDS,
+            )
 
 @sio.event
 async def mark_message_read(sid, data):
@@ -921,59 +1325,6 @@ async def broadcast_online_status(user_id: str, role: str, online: bool):
             if await redis.hexists(REDIS_ONLINE_USER, pid):
                 await sio.emit("user_online_status", data, to=await redis.hget(REDIS_ONLINE_USER, pid))
 
-# 廣播當前聊天室的聊天狀態
-# --- 带完整错误处理的 socket 事件 ---
-@sio.event
-async def sync_chat_mode_broadcast(sid, data):
-    db: Session = None
-    try:
-        # 1. 校验入参
-        if not data.get("room_uuid"):
-            logger.warning(f"客户端 {sid} 缺少 room_uuid 参数")
-            await sio.emit("error", {"msg": "缺少房间ID"}, to=sid)
-            return
-
-        # 2. 获取数据库连接
-        db = next(get_db())
-
-        # 3. 获取房间
-        room = await get_room(data["room_uuid"])
-        if not room:
-            logger.warning(f"房间不存在: {data['room_uuid']}")
-            await sio.emit("error", {"msg": "房间不存在"}, to=sid)
-            return
-
-        # 4. 构造数据
-        emit_data = {
-            "chatMode": data["chatMode"],
-            "isStreamAbort": False,
-            "isTyping": True
-        }
-
-        # 5. 特殊模式处理
-        if emit_data["chatMode"] == "nurseType":
-            emit_data["isStreamAbort"] = True
-            emit_data["isTyping"] = False
-
-        # 6. 广播消息
-        await sio.emit("sync_chat_mode", emit_data, room=data["room_uuid"])
-        logger.info(f"房间 {data['room_uuid']} 同步聊天模式成功")
-
-    except KeyError as e:
-        # 缺少字段错误
-        logger.error(f"数据格式错误，缺少字段: {str(e)}")
-        await sio.emit("error", {"msg": f"数据格式错误：{str(e)}"}, to=sid)
-
-    except Exception as e:
-        # 全局兜底错误（不会让服务崩溃）
-        logger.error(f"sync_chat_mode_broadcast 执行失败: {str(e)}", exc_info=True)
-        await sio.emit("error", {"msg": "服务器同步聊天模式失败"}, to=sid)
-
-    finally:
-        # 无论成功失败，确保数据库关闭
-        if db:
-            db.close()
-
 # 只有護士才會離開房間，病人除了斷開鏈接，否則一直會在房間内
 @sio.event
 async def leave_room(sid, data):
@@ -981,20 +1332,45 @@ async def leave_room(sid, data):
     if not room_uuid:
         return
 
-    # 1. 让该 sid 退出房间组（关键修复）
+    # 1. 从护士 Set 移除当前 sid
+    await _remove_nurse_sid(room_uuid, sid)
+
+    # 2. 清理房间信息
+    room = await get_room(room_uuid)
+    if room:
+        remaining = await _count_nurse_sids(room_uuid)
+        if remaining == 0:
+            # 所有护士连接都离开：清 nurse_sid/nurse_id，设置租约保留接管状态
+            # 只续租，不改控制状态 → bump_version=False
+            room["nurse_sid"] = None
+            room["nurse_id"] = None
+            now = int(time.time())
+            await set_room_control(
+                room_uuid,
+                bump_version=False,
+                lease_expires_at=now + NURSE_LEASE_SECONDS,
+            )
+            await save_room(room_uuid, room)
+        # 还有连接则保留 nurse_sid/nurse_id 不动（旧字段，后续删除）
+
+    # 3. 离开房间组
     await sio.leave_room(sid, room_uuid)
 
-    # 2. 获取房间信息并清理护士绑定（如果是当前护士）
-    room = await get_room(room_uuid)
-    if room and room.get("nurse_sid") == sid:
-        room["nurse_sid"] = None
-        room["nurse_id"] = None
-        # 恢复 AI 模式，避免残留接管状态
-        room["ai_enabled"] = True
-        room["abort_ai"] = False
-        await save_room(room_uuid, room)
+    # 4. 广播状态给房间剩余成员
+    await _broadcast_room_state(room_uuid)
 
-    # 3. 广播护士离开（通知房间内其他成员，如病人）
+    # 5. 单独给离开的护士 sid 发一次快照（它已不在 room 内，用于护士端自己重置 chatMode）
+    ctrl = await get_room_control(room_uuid)
+    await sio.emit("conversation:state", {
+        "room_uuid": room_uuid,
+        "control_state": ctrl["control_state"],
+        "owner_id": ctrl["owner_id"],
+        "version": ctrl["version"],
+        "lease_expires_at": ctrl["lease_expires_at"],
+        "ai_session_id": room.get("ai_session_id") if room else None,
+    }, to=sid)
+
+    # 6. 旧事件保留，兼容现有前端提示
     await sio.emit("nurse_leave", room=room_uuid)
 
 @sio.event
