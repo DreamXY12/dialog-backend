@@ -1336,12 +1336,11 @@ async def leave_room(sid, data):
     await _remove_nurse_sid(room_uuid, sid)
 
     # 2. 清理房间信息
+    remaining = 0
     room = await get_room(room_uuid)
     if room:
         remaining = await _count_nurse_sids(room_uuid)
         if remaining == 0:
-            # 所有护士连接都离开：清 nurse_sid/nurse_id，设置租约保留接管状态
-            # 只续租，不改控制状态 → bump_version=False
             room["nurse_sid"] = None
             room["nurse_id"] = None
             now = int(time.time())
@@ -1351,15 +1350,14 @@ async def leave_room(sid, data):
                 lease_expires_at=now + NURSE_LEASE_SECONDS,
             )
             await save_room(room_uuid, room)
-        # 还有连接则保留 nurse_sid/nurse_id 不动（旧字段，后续删除）
 
-    # 3. 离开房间组
+    # 3. 离开房间组（当前 sid 从此收不到 room 广播）
     await sio.leave_room(sid, room_uuid)
 
-    # 4. 广播状态给房间剩余成员
+    # 4. 广播状态给房间剩余成员（病人 + 剩余护士 tab）
     await _broadcast_room_state(room_uuid)
 
-    # 5. 单独给离开的护士 sid 发一次快照（它已不在 room 内，用于护士端自己重置 chatMode）
+    # 5. 单独给离开的护士 sid 补发快照（它已不在 room 内）
     ctrl = await get_room_control(room_uuid)
     await sio.emit("conversation:state", {
         "room_uuid": room_uuid,
@@ -1370,8 +1368,9 @@ async def leave_room(sid, data):
         "ai_session_id": room.get("ai_session_id") if room else None,
     }, to=sid)
 
-    # 6. 旧事件保留，兼容现有前端提示
-    await sio.emit("nurse_leave", room=room_uuid)
+    # 6. 只有最后一个护士连接离开，才通知病人"护士离开了"
+    if remaining == 0:
+        await sio.emit("nurse_leave", room=room_uuid)
 
 @sio.event
 async def nurse_work_time_update(sid, data):
